@@ -1,339 +1,313 @@
-# `extract.py`
+# HSBC transaction tools
 
-## Usage
+This repository contains three command-line utilities for normalizing and
+combining financial transactions in one shared schema:
 
-Extract card transactions from similarly structured HSBC-style PDFs.
+- [`extract.py`](extract.py) extracts card transactions from HSBC-style PDF
+  statements using word coordinates and visual columns.
+- [`convert.py`](convert.py) converts simple three-column bank CSV exports into
+  the same output layout.
+- [`combine.py`](combine.py) validates and combines numbered transaction CSV
+  and JSONL batches, removing exact duplicates by default.
 
-The parser uses word coordinates instead of plain-text spacing. It expects four
-visual columns: received date, transaction date, details, and amount.
+All three tools support batch processing and a separate JSON Lines warning log
+for records that need review. The extractor and converter create normalized
+batches; the combiner consolidates those batches into one CSV/JSONL pair.
 
-Install:
+For implementation details and pseudocode, see
+[`extract.md`](extract.md), [`convert.md`](convert.md), and
+[`combine.md`](combine.md).
+
+## Requirements
+
+- Python 3.10 or later
+- `pdfplumber` for PDF extraction
+
+The CSV converter and batch combiner otherwise use only the Python standard
+library.
+
+## Setup
+
+From the repository root, create a virtual environment and install the
+dependency:
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-Example:
-```python
+On Windows PowerShell, activate the environment with:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Run the scripts from the repository root; none of the utilities needs to be
+installed as a package.
+
+## Shared output schema
+
+All three tools use compatible transaction records. Important fields include:
+
+| Field | Meaning |
+| --- | --- |
+| `source_file` | Name of the input PDF or CSV |
+| `page` | PDF page number; empty for bank CSV input |
+| `statement_date` | Statement date when known |
+| `cardholder` | Cardholder/account-holder when known |
+| `card_last4` | Last four card or account digits |
+| `received_date` | ISO date received or posted |
+| `transaction_date` | ISO transaction date |
+| `details` | Normalized transaction description |
+| `amount` | Unsigned amount with two decimal places |
+| `signed_amount` | Positive debit or negative credit |
+| `direction` | `debit` or `credit` |
+| `currency` | Assigned statement currency |
+| `foreign_*` | Optional PDF foreign-exchange metadata |
+| `raw_amount` | Amount text from the source |
+
+The repository uses a reporting-oriented sign convention:
+
+- debits are positive;
+- credits are negative.
+
+This differs from many bank CSV exports, so `convert.py` deliberately reverses
+the source sign when creating `signed_amount`.
+
+## Extract transactions from PDFs
+
+Use `extract.py` for similarly structured HSBC-style card statement PDFs. The
+parser expects visual columns for received date, transaction date, details, and
+amount.
+
+The input arguments can be individual PDFs, directories searched recursively,
+or glob patterns:
+
+```bash
 python extract.py ./statements \
-    --csv transactions.csv \
-    --jsonl transactions.jsonl \
+    --csv output/card_transactions.csv \
+    --jsonl output/card_transactions.jsonl \
+    --warnings output/pdf_warnings.jsonl \
     --currency GBP
 ```
 
-## Purpose
+Common options:
 
-`extract.py` batch-extracts card transactions from HSBC-style PDF statements. It
-does not rely on spaces in the PDF's extracted text. Instead, it uses the
-coordinates of individual words to reconstruct visual lines and divide each
-line into four columns:
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--csv PATH` | `transactions.csv` | Transaction CSV destination |
+| `--jsonl PATH` | Not written | Optional transaction JSONL destination |
+| `--warnings PATH` | `parse_warnings.jsonl` | Warning JSONL destination |
+| `--currency CODE` | `GBP` | Currency stored on every transaction |
+| `--include-full-card` | Off | Include full card numbers in output |
+| `--fail-on-warning` | Off | Exit with status 2 when warnings exist |
 
-1. received date;
-2. transaction date;
-3. transaction details;
-4. amount.
+Pass an empty currency string to leave `currency` unset:
 
-The script writes transactions to CSV, can optionally write them to JSON Lines,
-and always writes suspicious or unparseable lines to a warning file.
+```bash
+python extract.py ./statements --currency ""
+```
 
-## Data model
+Full card numbers are omitted by default. Use `--include-full-card` only when
+the additional sensitive data is required and the output can be stored
+appropriately.
 
-The script uses three data classes:
+See [`extract.md`](extract.md) for the coordinate parsing rules, continuation
+line handling, pseudocode, and known limitations.
 
-- `Line` contains words that appear on the same visual line. Its `text`
-  property orders the words from left to right.
-- `Transaction` contains the normalized transaction fields, source metadata,
-  card context, and optional foreign-exchange information.
-- `ParseWarning` records the source PDF, page, original line, and reason that a
-  line could not be confidently parsed.
+## Convert bank CSV exports
 
-The full card number is excluded from normal output. By default, only
-`card_last4` is retained. The full number is populated only when
-`--include-full-card` is used.
+Use `convert.py` for CSV files whose rows have three fields:
 
-## Overall processing flow
+```csv
+28/07/2021,CAFFE NERO BIRMINGHAM,-1.35
+29/07/2021,SALARY,2500.00
+```
 
-### 1. Parse command-line options
+The first row may be a recognized header. Descriptions containing commas must
+be CSV-quoted:
 
-`build_parser()` accepts one or more PDF files, directories, or glob patterns.
-It also configures:
+```csv
+date,description,amount
+28/07/2021,"CAFE, BIRMINGHAM",-1.35
+```
 
-- the CSV destination;
-- optional transaction JSONL output;
-- the warnings JSONL destination;
-- the statement currency;
-- whether to include full card numbers;
-- whether warnings should cause a non-zero exit status.
+By default, source filenames must use:
 
-### 2. Discover input PDFs
+```text
+XX-XX-XX-YYYYYYYY.csv
+```
 
-`collect_pdfs()` handles each supplied input as follows:
+For example, `12-34-56-12345678.csv` identifies sort code `12-34-56` and
+account number `12345678`. Only the account suffix `5678` is placed in
+`card_last4`.
 
-- a PDF file is added directly;
-- a directory is searched recursively for `*.pdf`;
-- anything else is treated as a glob pattern.
+Convert one file or a recursively searched directory:
 
-Resolved paths are stored in a set to remove duplicates, then sorted to make
-batch processing deterministic.
+```bash
+python convert.py ./bank_csvs \
+    --csv output/bank_transactions.csv \
+    --jsonl output/bank_transactions.jsonl \
+    --warnings output/conversion_warnings.jsonl \
+    --currency GBP
+```
 
-### 3. Process each PDF independently
+Common options:
 
-`main()` calls `extract_pdf()` for every discovered file. An exception from one
-PDF is converted into a warning so that the remaining files can still be
-processed.
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--csv PATH` | `transactions.csv` | Transaction CSV destination |
+| `--jsonl PATH` | Not written | Optional transaction JSONL destination |
+| `--warnings PATH` | `conversion_warnings.jsonl` | Warning JSONL destination |
+| `--currency CODE` | `GBP` | Currency stored on every transaction |
+| `--cardholder TEXT` | Empty | Holder value applied to every row |
+| `--statement-date DATE` | Empty | ISO `YYYY-MM-DD` date applied to every row |
+| `--allow-nonstandard-filenames` | Off | Convert files with other names |
+| `--fail-on-warning` | Off | Exit with status 2 when warnings exist |
 
-### 4. Reconstruct each PDF page
+For example:
 
-For every page, `extract_pdf()` performs two extractions:
+```bash
+python convert.py './bank_csvs/**/*.csv' \
+    --csv output/bank_transactions.csv \
+    --cardholder "Example Account" \
+    --statement-date 2026-07-28 \
+    --currency GBP
+```
 
-- plain page text is used to find the statement date;
-- positioned words are used to reconstruct lines and transaction columns.
+Quote glob patterns so the script, rather than the shell, can expand recursive
+patterns consistently.
 
-`group_words_into_lines()` sorts words by vertical position and then horizontal
-position. A word joins the current line when its `top` coordinate is within
-`2.2` points of that line. The line's vertical position is updated using a
-running mean, which helps words with different font sizes remain grouped.
+See [`convert.md`](convert.md) for validation rules, field mapping, amount-sign
+conversion, pseudocode, and known limitations.
 
-### 5. Find transaction sections and card context
+## Combine normalized batches
 
-A transaction section begins at a line containing
-`YOUR TRANSACTION DETAILS`.
+Use `combine.py` to consolidate outputs from the extractor, converter, or any
+process that writes the same schema. Input basenames must contain a positive
+integer suffix:
 
-For each section, `find_card_context()` searches up to eight preceding lines for
-a 16-digit card number formatted as four groups of four digits. Text before the
-number is treated as the cardholder name. If there is no such text, the previous
-line may be used, provided it is not a known statement heading.
+```text
+transactions1.csv
+transactions1.jsonl
+transactions2.csv
+transactions10.jsonl
+```
 
-Cardholder and card number context are carried forward across sections and
-pages. This allows later sections to inherit the most recently identified card
-when the PDF does not repeat it locally.
+The suffix controls processing order. Records retain their order within each
+file. For the same suffix, CSV is processed before JSONL.
 
-The section ends at the next transaction-section title or at the end of the
-page. A card-number line, a "no transactions" line, or an interest-summary line
-can terminate it earlier.
+With no arguments, the current directory is searched recursively:
 
-### 6. Split lines into visual columns
+```bash
+python combine.py
+```
 
-`split_columns()` assigns each word according to its left coordinate (`x0`) as
-a fraction of page width:
+Select a directory or quoted glob and explicit destinations when needed:
 
-| Page range | Field |
+```bash
+python combine.py ./batches \
+    --csv output/transactions.csv \
+    --jsonl output/transactions.jsonl \
+    --warnings output/combine_warnings.jsonl
+```
+
+Common options:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--csv PATH` | `transactions.csv` | Combined CSV destination |
+| `--jsonl PATH` | `transactions.jsonl` | Combined JSONL destination |
+| `--warnings PATH` | `combine_warnings.jsonl` | Validation warning destination |
+| `--keep-duplicates` | Off | Retain records identical in every output field |
+| `--fail-on-warning` | Off | Exit with status 2 when warnings exist |
+
+The combiner always writes both transaction formats. It normalizes CSV and JSON
+representations before comparing records, so the same batch saved as both
+formats can be deduplicated. The first exact copy is retained. Duplicate removal
+is reported in the terminal but does not count as a warning.
+
+Schema differences are auditable:
+
+- missing fields are filled with null;
+- unknown fields are omitted;
+- empty required fields and invalid page values are reported;
+- malformed JSON and non-object JSONL values are skipped.
+
+Most schema warnings retain the normalized record in the output. Use the
+warning log to decide whether those records need repair.
+
+See [`combine.md`](combine.md) for discovery and ordering rules,
+normalization, validation, deduplication pseudocode, and known limitations.
+
+### Example end-to-end workflow
+
+Create numbered batches so the combiner can discover and order them:
+
+```bash
+python extract.py ./statements \
+    --csv batches/transactions1.csv \
+    --warnings batches/extract_warnings.jsonl
+
+python convert.py ./bank_csvs \
+    --csv batches/transactions2.csv \
+    --warnings batches/conversion_warnings.jsonl
+
+python combine.py ./batches \
+    --csv output/transactions.csv \
+    --jsonl output/transactions.jsonl \
+    --warnings output/combine_warnings.jsonl \
+    --fail-on-warning
+```
+
+The intermediate batches are CSV-only, while the combiner writes the final
+dataset in both formats. If both CSV and JSONL copies of an intermediate batch
+are retained, default exact deduplication normally leaves one copy of each
+normalized record.
+
+Do not direct multiple commands to the same output path sequentially: every
+writer opens its destination in write mode and replaces existing content.
+
+## Working with warnings
+
+All three tools separate valid or retained transactions from warnings. A
+warning can represent:
+
+- a suspicious PDF line;
+- an invalid or skipped source CSV row;
+- unexpected filename metadata;
+- missing, unknown, or invalid combined-schema values;
+- malformed JSONL content;
+- a source file that could not be processed.
+
+Warnings do not stop a normal batch. Review every warning JSONL before treating
+transaction output as complete. For automated validation, add
+`--fail-on-warning`; results are still written, but the process exits with
+status `2` when any warning exists.
+
+Exit statuses are:
+
+| Status | Meaning |
 | --- | --- |
-| Before 18.5% | Received date |
-| 18.5% to 31.5% | Transaction date |
-| 31.5% to 83.5% | Details |
-| From 83.5% onward | Amount |
+| `0` | Processing completed without a warning-triggered failure |
+| `1` | No matching input files were found |
+| `2` | Warnings exist and `--fail-on-warning` was used |
 
-Using page-width fractions makes the parser tolerant of PDFs that use the same
-layout at different scales.
+An invalid command-line value, such as a malformed `--statement-date`, is
+reported by `argparse` and normally exits with status `2` before processing.
 
-### 7. Recognize a transaction row
+## Data handling
 
-A line becomes a new transaction only when all three of these parse
-successfully:
+PDF statements, input CSV/JSONL batches, combined transaction outputs, and
+warning logs contain financial data. In particular:
 
-1. received date;
-2. transaction date;
-3. amount.
+- warning logs can include original source rows;
+- source filenames can contain a full bank account number;
+- `--include-full-card` adds full card numbers to PDF-derived output.
+- the combined schema excludes `full_card_number`; an extractor batch that
+  contains this field has it omitted and generates a warning.
 
-`parse_pdf_date()` accepts dates such as `4 Jan 24` or `4 Jan 2024`.
-Two-digit years are placed near the statement year when a statement date is
-known. Without a statement date, the function uses the conventional pivot:
-`00`-`68` become 2000-2068 and `69`-`99` become 1969-1999. Invalid calendar
-dates are rejected.
-
-`parse_amount()` accepts:
-
-- comma-separated or ungrouped values with exactly two decimal places;
-- an optional leading minus sign;
-- an optional `CR` or `DR` suffix.
-
-A leading minus sign or `CR` marks a credit. Credits receive a negative
-`signed_amount`; all other values, including `DR`, receive a positive
-`signed_amount`. The unsigned `amount` is always stored as a positive,
-two-decimal value.
-
-When a row is recognized, the transaction receives the current statement/card
-context and becomes the current transaction to which following continuation
-lines may belong.
-
-### 8. Handle continuation lines
-
-Lines that are not complete transaction rows are checked in this order:
-
-1. A details value matching `<amount> <currency>@<rate>` populates
-   `foreign_amount`, `foreign_currency`, and `exchange_rate`.
-2. `VISA EXCHANGE RATE` sets `exchange_rate_source` to `Visa`.
-3. Text occupying the details column, with no amount, is appended to the
-   current transaction's details.
-4. A line that occupies a date or amount column but still did not parse is
-   recorded as a warning.
-
-The first three cases require a previously parsed current transaction.
-
-### 9. Write results and select an exit status
-
-The CSV writer creates parent directories, writes a header, and emits all
-transactions. It uses UTF-8 with a byte-order mark (`utf-8-sig`) for spreadsheet
-compatibility.
-
-The optional transaction file and the warning file use JSON Lines: one JSON
-object per line.
-
-The process exits with:
-
-- `0` after a normal batch run;
-- `1` if no PDFs were found;
-- `2` if `--fail-on-warning` was supplied and at least one warning exists.
-
-## Detailed pseudocode
-
-```text
-FUNCTION main:
-    args = parse command-line arguments
-    pdfs = collect all unique PDFs from files, directories, and globs
-
-    IF pdfs is empty:
-        print error
-        RETURN 1
-
-    all_transactions = empty list
-    all_warnings = empty list
-
-    FOR each pdf in sorted pdfs:
-        TRY:
-            transactions, warnings = extract_pdf(
-                pdf,
-                currency,
-                include_full_card
-            )
-        CATCH any processing error:
-            add file-level warning
-            CONTINUE
-
-        append transactions to all_transactions
-        append warnings to all_warnings
-        print per-file counts
-
-    write all_transactions to CSV
-
-    IF a transaction JSONL path was supplied:
-        write all_transactions to JSONL
-
-    write all_warnings to warning JSONL
-    print total counts
-
-    IF fail-on-warning is enabled AND warnings exist:
-        RETURN 2
-    RETURN 0
-```
-
-```text
-FUNCTION extract_pdf(pdf_path, currency, include_full_card):
-    transactions = empty list
-    warnings = empty list
-
-    current_cardholder = none
-    current_card = none
-    statement_date = none
-
-    OPEN PDF:
-        FOR each page, numbered from 1:
-            page_text = extract plain text
-            parsed_statement_date = find statement date in page_text
-
-            IF parsed_statement_date exists:
-                statement_date = parsed_statement_date
-
-            words = extract positioned words
-            lines = group words into visual lines
-            section_starts = indexes of transaction-section titles
-
-            FOR each transaction section:
-                cardholder, card = search up to eight lines above title
-
-                IF cardholder was found:
-                    current_cardholder = cardholder
-                IF card was found:
-                    current_card = card
-
-                section_end = next section title, otherwise end of page
-                current_transaction = none
-
-                FOR each line between section title and section_end:
-                    raw_line = normalize whitespace
-
-                    IF line is empty:
-                        CONTINUE
-
-                    IF line contains a card number or is the "Card number" label:
-                        BREAK
-
-                    IF line is a heading or terminator:
-                        IF line says no transactions or begins interest summary:
-                            BREAK
-                        CONTINUE
-
-                    received, transacted, details, amount_text =
-                        split line by horizontal position
-
-                    received_date = parse received
-                    transaction_date = parse transacted
-                    parsed_amount = parse amount_text
-
-                    IF both dates and amount are valid:
-                        create Transaction using:
-                            source file and page
-                            statement date
-                            current cardholder and card last four digits
-                            normalized dates
-                            details
-                            unsigned and signed amounts
-                            credit/debit direction
-                            currency
-                            raw amount
-                            full card only when explicitly requested
-
-                        append transaction
-                        current_transaction = transaction
-                        CONTINUE
-
-                    continuation = details if present, otherwise raw_line
-
-                    IF current_transaction exists
-                       AND continuation is foreign amount/currency/rate:
-                        set foreign-exchange fields
-                        CONTINUE
-
-                    IF current_transaction exists
-                       AND continuation is "VISA EXCHANGE RATE":
-                        set exchange-rate source to Visa
-                        CONTINUE
-
-                    IF current_transaction exists
-                       AND details exists
-                       AND amount column is empty:
-                        append details to current transaction description
-                        CONTINUE
-
-                    IF any date or amount column was occupied:
-                        add parse warning for this line
-
-    RETURN transactions, warnings
-```
-
-## Important assumptions and limitations
-
-- The statement must preserve the expected four-column visual layout.
-- Transaction section titles and other headings must resemble the hard-coded
-  HSBC wording.
-- Transaction dates use English three-letter month names.
-- A normal transaction must contain both dates and its amount on one visual
-  line.
-- Foreign-exchange metadata is recognized only in the exact form
-  `123.45 USD@1.2345`.
-- Statement-date detection first looks for `Statement Date ...`; its fallback
-  uses the first plausible full date in the extracted page text.
-- Warning generation is deliberately conservative: it identifies suspicious
-  lines for audit but does not stop the batch unless `--fail-on-warning` is set.
+Keep these files out of source control and store them with access controls
+appropriate for financial records.
