@@ -5,5 +5,7 @@ __pycache__/
 .env
 .idea/
 
+transaction*.*
+
 *.csv
 *.jsonl
